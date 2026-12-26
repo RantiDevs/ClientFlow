@@ -28,10 +28,16 @@ app.use(cors({
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
-app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+// Note: uploaded files are NOT served as public static assets.
+// All document access goes through the authenticated download route at
+// GET /api/documents/:id/download which enforces ownership/role checks.
 
 app.get("/api/health", (req, res) => {
   res.json({ status: "ok", timestamp: new Date().toISOString(), version: "1.0.0" });
+});
+
+app.get("/api/healthz", (req, res) => {
+  res.json({ status: "ok" });
 });
 
 app.use("/api/auth", authRoutes);

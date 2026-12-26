@@ -40,11 +40,36 @@ router.get("/", authenticateToken, async (req, res) => {
       idx++;
     }
 
+    // Build the count query using the SAME filter clause as the list query so
+    // non-admin users cannot infer global transaction volume from the total.
+    let countSql = `SELECT COUNT(*) FROM transactions t WHERE 1=1`;
+    const countParams = [];
+    let cIdx = 1;
+    if (req.user.role === "investor" || req.user.role === "tenant") {
+      countSql += ` AND t.user_id = $${cIdx}`;
+      countParams.push(req.user.id);
+      cIdx++;
+    } else if (user_id && req.user.role === "admin") {
+      countSql += ` AND t.user_id = $${cIdx}`;
+      countParams.push(user_id);
+      cIdx++;
+    }
+    if (type && type !== "All") {
+      countSql += ` AND t.type = $${cIdx}`;
+      countParams.push(type);
+      cIdx++;
+    }
+    if (status && status !== "All") {
+      countSql += ` AND t.status = $${cIdx}`;
+      countParams.push(status);
+      cIdx++;
+    }
+
     sql += ` ORDER BY t.created_at DESC LIMIT $${idx} OFFSET $${idx + 1}`;
     params.push(Number(limit), Number(offset));
 
     const result = await query(sql, params);
-    const countResult = await query("SELECT COUNT(*) FROM transactions WHERE 1=1", []);
+    const countResult = await query(countSql, countParams);
     res.json({ transactions: result.rows, total: parseInt(countResult.rows[0].count) });
   } catch (err) {
     console.error(err);
@@ -53,21 +78,21 @@ router.get("/", authenticateToken, async (req, res) => {
 });
 
 // GET /api/transactions/financials — monthly income/expense chart data
+// Admins see global aggregates; all other roles see only their own transactions.
 router.get("/financials", authenticateToken, async (req, res) => {
   try {
-    const result = await query(
-      `SELECT
+    const isAdmin = req.user.role === "admin";
+    const sql = `SELECT
          TO_CHAR(created_at, 'Mon') as month,
          EXTRACT(MONTH FROM created_at) as month_num,
          EXTRACT(YEAR FROM created_at) as year,
          SUM(CASE WHEN type = 'income' AND amount > 0 THEN amount ELSE 0 END) as income,
          SUM(CASE WHEN type = 'expense' OR amount < 0 THEN ABS(amount) ELSE 0 END) as expense
        FROM transactions
-       WHERE created_at >= NOW() - INTERVAL '6 months'
+       WHERE created_at >= NOW() - INTERVAL '6 months'${isAdmin ? "" : " AND user_id = $1"}
        GROUP BY month, month_num, year
-       ORDER BY year, month_num`,
-      []
-    );
+       ORDER BY year, month_num`;
+    const result = await query(sql, isAdmin ? [] : [req.user.id]);
     res.json(result.rows);
   } catch (err) {
     res.status(500).json({ error: "Internal server error" });
@@ -86,14 +111,21 @@ router.get("/:id", authenticateToken, async (req, res) => {
       [req.params.id]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: "Transaction not found" });
-    res.json(result.rows[0]);
+
+    const trx = result.rows[0];
+    if (req.user.role !== "admin" && trx.user_id !== req.user.id) {
+      return res.status(403).json({ error: "You do not have access to this transaction." });
+    }
+
+    res.json(trx);
   } catch (err) {
     res.status(500).json({ error: "Internal server error" });
   }
 });
 
 // POST /api/transactions
-router.post("/", authenticateToken, async (req, res) => {
+// Admin only: this route can change wallet balances.
+router.post("/", authenticateToken, requireRole("admin"), async (req, res) => {
   try {
     const { description, amount, type, property_id, status, reference_id } = req.body;
     if (!description || amount === undefined || !type) {
@@ -123,26 +155,26 @@ router.post("/", authenticateToken, async (req, res) => {
 router.post("/transfer", authenticateToken, async (req, res) => {
   try {
     const { amount, recipient_name, note } = req.body;
-    if (!amount || !recipient_name) {
-      return res.status(400).json({ error: "Amount and recipient are required" });
-    }
-    if (amount <= 0) {
-      return res.status(400).json({ error: "Amount must be positive" });
+    const value = Number(amount);
+    if (!recipient_name || !Number.isFinite(value) || value <= 0) {
+      return res.status(400).json({ error: "A recipient and a positive amount are required" });
     }
 
-    const balanceRes = await query("SELECT wallet_balance FROM users WHERE id = $1", [req.user.id]);
-    const balance = parseFloat(balanceRes.rows[0]?.wallet_balance || 0);
-    if (balance < amount) {
+    // One statement, so two requests at the same moment cannot overdraw the wallet.
+    const result = await query(
+      `WITH debit AS (
+         UPDATE users SET wallet_balance = wallet_balance - $2::numeric
+         WHERE id = $1 AND wallet_balance >= $2::numeric
+         RETURNING id
+       )
+       INSERT INTO transactions (user_id, description, amount, type, status, created_at)
+       SELECT id, $3, -($2::numeric), 'transfer', 'completed', NOW() FROM debit
+       RETURNING *`,
+      [req.user.id, value, `Transfer to ${recipient_name}${note ? " — " + note : ""}`]
+    );
+    if (result.rows.length === 0) {
       return res.status(400).json({ error: "Insufficient balance" });
     }
-
-    const result = await query(
-      `INSERT INTO transactions (user_id, description, amount, type, status, created_at)
-       VALUES ($1, $2, $3, 'transfer', 'completed', NOW()) RETURNING *`,
-      [req.user.id, `Transfer to ${recipient_name}${note ? " — " + note : ""}`, -Math.abs(amount)]
-    );
-
-    await query("UPDATE users SET wallet_balance = wallet_balance - $1 WHERE id = $2", [Math.abs(amount), req.user.id]);
 
     res.status(201).json(result.rows[0]);
   } catch (err) {

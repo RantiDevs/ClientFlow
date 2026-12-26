@@ -1,6 +1,21 @@
 const jwt = require("jsonwebtoken");
+const crypto = require("crypto");
 
-const JWT_SECRET = process.env.JWT_SECRET || "clientflow_secret_key_2024";
+let JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "JWT_SECRET environment variable is required in production. Set it as a Replit Secret before starting the API server."
+    );
+  }
+  // Development only: generate a fresh ephemeral secret on each restart.
+  // Tokens issued before a restart will not validate after — no hardcoded fallback.
+  JWT_SECRET = crypto.randomBytes(48).toString("base64url");
+  console.warn(
+    "[auth] JWT_SECRET not set. Generated an ephemeral development secret. " +
+      "Configure JWT_SECRET as a Replit Secret to persist sessions across restarts."
+  );
+}
 
 const authenticateToken = (req, res, next) => {
   const authHeader = req.headers["authorization"];

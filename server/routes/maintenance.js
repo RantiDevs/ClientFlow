@@ -61,7 +61,14 @@ router.get("/:id", authenticateToken, async (req, res) => {
       [req.params.id]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: "Ticket not found" });
-    res.json(result.rows[0]);
+
+    const ticket = result.rows[0];
+    // Only admins or the ticket owner may view it.
+    if (req.user.role !== "admin" && ticket.user_id !== req.user.id) {
+      return res.status(403).json({ error: "You do not have access to this ticket." });
+    }
+
+    res.json(ticket);
   } catch (err) {
     res.status(500).json({ error: "Internal server error" });
   }
@@ -91,6 +98,13 @@ router.post("/", authenticateToken, async (req, res) => {
 router.put("/:id", authenticateToken, async (req, res) => {
   try {
     const { title, description, priority, status, assigned_to, resolution_notes } = req.body;
+
+    const ownerCheck = await query("SELECT user_id FROM maintenance_tickets WHERE id = $1", [req.params.id]);
+    if (ownerCheck.rows.length === 0) return res.status(404).json({ error: "Ticket not found" });
+    // Only admins or the ticket owner may update it.
+    if (req.user.role !== "admin" && ownerCheck.rows[0].user_id !== req.user.id) {
+      return res.status(403).json({ error: "You do not have access to this ticket." });
+    }
 
     const updates = [];
     const params = [];

@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const bcrypt = require("bcryptjs");
 const nodemailer = require("nodemailer");
+const crypto = require("crypto");
 const { query } = require("../db");
 const { generateToken, authenticateToken } = require("../middleware/auth");
 
@@ -10,6 +11,19 @@ const WARN_AFTER = 2;
 const LOCKOUT_MS = 15 * 60 * 1000;
 
 const failedAttempts = new Map();
+
+// Limits guessing of 6-digit codes: MAX_ATTEMPTS per email, then a lockout.
+function codeLocked(res, email) {
+  if (!getAttemptInfo(`code:${email}`).lockedUntil) return false;
+  res.status(429).json({ error: "Too many incorrect codes. Please try again in 15 minutes." });
+  return true;
+}
+
+// Only expose the verification/reset code in API responses when SMTP is missing
+// AND we are NOT in production. This prevents a misconfigured production
+// deployment from leaking codes to anyone who can hit the endpoint.
+const IS_PROD = process.env.NODE_ENV === "production";
+const exposeDevCode = (code, devMode) => (devMode && !IS_PROD ? code : undefined);
 
 function getAttemptInfo(email) {
   const info = failedAttempts.get(email) || { count: 0, lockedUntil: null };
@@ -35,7 +49,7 @@ function clearAttempts(email) {
 }
 
 function generateVerificationCode() {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return crypto.randomInt(100000, 1000000).toString();
 }
 
 function createTransporter() {
@@ -205,9 +219,11 @@ router.post("/register", async (req, res) => {
       return res.status(400).json({ error: "Password must be at least 8 characters long." });
     }
 
-    const allowedRoles = ["investor", "tenant", "admin", "verdafarms"];
+    const allowedRoles = ["investor", "tenant"];
     if (!allowedRoles.includes(role)) {
-      return res.status(400).json({ error: "Invalid account type selected." });
+      return res.status(400).json({
+        error: "Invalid account type. Admin and Verda Farms accounts must be provisioned by an existing administrator.",
+      });
     }
 
     const normalizedEmail = email.toLowerCase().trim();
@@ -244,7 +260,7 @@ router.post("/register", async (req, res) => {
     res.status(201).json({
       message: "Account created. Please check your email for a 6-digit verification code.",
       email: normalizedEmail,
-      devCode: emailResult.devMode ? code : undefined,
+      devCode: exposeDevCode(code, emailResult.devMode),
     });
   } catch (err) {
     console.error("Register error:", err);
@@ -261,6 +277,7 @@ router.post("/verify-email", async (req, res) => {
     }
 
     const normalizedEmail = email.toLowerCase().trim();
+    if (codeLocked(res, normalizedEmail)) return;
 
     const result = await query(
       `SELECT * FROM email_verifications
@@ -270,6 +287,7 @@ router.post("/verify-email", async (req, res) => {
     );
 
     if (result.rows.length === 0) {
+      recordFailure(`code:${normalizedEmail}`);
       return res.status(400).json({
         error: "The code is incorrect or has expired. Please request a new one.",
       });
@@ -331,7 +349,7 @@ router.post("/resend-verification", async (req, res) => {
 
     res.json({
       message: "A new verification code has been sent to your email.",
-      devCode: emailResult.devMode ? code : undefined,
+      devCode: exposeDevCode(code, emailResult.devMode),
     });
   } catch (err) {
     console.error("Resend verification error:", err);
@@ -370,6 +388,15 @@ router.post("/forgot-password", async (req, res) => {
 
     const transporter = createTransporter();
     if (!transporter) {
+      if (IS_PROD) {
+        console.error(
+          "[auth] SMTP is not configured — password reset email cannot be sent in production."
+        );
+        return res.status(503).json({
+          error:
+            "Password reset is temporarily unavailable. Please contact support.",
+        });
+      }
       console.log(`[DEV MODE] Password reset code for ${normalizedEmail}: ${code}`);
       return res.json({
         message: "If an account with this email exists, a reset code has been sent.",
@@ -424,6 +451,7 @@ router.post("/reset-password", async (req, res) => {
     }
 
     const normalizedEmail = email.toLowerCase().trim();
+    if (codeLocked(res, normalizedEmail)) return;
 
     const result = await query(
       `SELECT * FROM password_resets
@@ -433,6 +461,7 @@ router.post("/reset-password", async (req, res) => {
     );
 
     if (result.rows.length === 0) {
+      recordFailure(`code:${normalizedEmail}`);
       return res.status(400).json({
         error: "The code is incorrect or has expired. Please request a new one.",
       });
@@ -459,6 +488,7 @@ router.post("/verify-reset-code", async (req, res) => {
     }
 
     const normalizedEmail = email.toLowerCase().trim();
+    if (codeLocked(res, normalizedEmail)) return;
     const result = await query(
       `SELECT id FROM password_resets
        WHERE email = $1 AND code = $2 AND used = false AND expires_at > NOW()
@@ -467,6 +497,7 @@ router.post("/verify-reset-code", async (req, res) => {
     );
 
     if (result.rows.length === 0) {
+      recordFailure(`code:${normalizedEmail}`);
       return res.status(400).json({ error: "The code is incorrect or has expired." });
     }
 
